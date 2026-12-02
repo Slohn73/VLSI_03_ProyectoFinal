@@ -1,1085 +1,300 @@
-library IEEE;
-use IEEE.STD_LOGIC_1164.ALL;
-use IEEE.NUMERIC_STD.ALL;
-
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
 entity robot_fsm is
-    port (
-        clk   : in STD_LOGIC;
-        reset : in STD_LOGIC;
-
-        -- Desde light_detector.
-        light_detected : in STD_LOGIC_VECTOR(3 downto 0);
-
-        -- Desde ultrasonic_controller.
-        distance_front : in STD_LOGIC_VECTOR(8 downto 0);
-        distance_left  : in STD_LOGIC_VECTOR(8 downto 0);
-        distance_right : in STD_LOGIC_VECTOR(8 downto 0);
-        distance_back  : in STD_LOGIC_VECTOR(8 downto 0);
-
-        dist_valid : in STD_LOGIC_VECTOR(3 downto 0);
-        scan_done  : in STD_LOGIC;
-
-        -- Desde motor_control.
-        motor_ready : in STD_LOGIC;
-
-        -- Desde maneuver_timer.
-        timer_done : in STD_LOGIC;
-        timer_busy : in STD_LOGIC;
-
-        -- Hacia motor_control.
-        command     : out STD_LOGIC_VECTOR(2 downto 0);
-        speed_left  : out STD_LOGIC_VECTOR(7 downto 0);
-        speed_right : out STD_LOGIC_VECTOR(7 downto 0);
-
-        -- Hacia maneuver_timer.
-        timer_start       : out STD_LOGIC;
-        timer_cancel      : out STD_LOGIC;
-        timer_duration_ms : out STD_LOGIC_VECTOR(15 downto 0);
-
-        -- Hacia display_control.
-        state_out : out STD_LOGIC_VECTOR(3 downto 0)
-    );
-end robot_fsm;
-
-architecture RTL of robot_fsm is
-
-    --------------------------------------------------
-    -- Comandos de movimiento.
-    --------------------------------------------------
-
-    constant CMD_STOP : STD_LOGIC_VECTOR(2 downto 0)
-        := "000";
-
-    constant CMD_FORWARD : STD_LOGIC_VECTOR(2 downto 0)
-        := "001";
-
-    constant CMD_BACKWARD : STD_LOGIC_VECTOR(2 downto 0)
-        := "010";
-
-    constant CMD_LEFT : STD_LOGIC_VECTOR(2 downto 0)
-        := "011";
-
-    constant CMD_RIGHT : STD_LOGIC_VECTOR(2 downto 0)
-        := "100";
-
-    --------------------------------------------------
-    -- Velocidades PWM.
-    --------------------------------------------------
-
-    constant V_STOP : STD_LOGIC_VECTOR(7 downto 0)
-        := x"00";
-
-    constant V_FORWARD : STD_LOGIC_VECTOR(7 downto 0)
-        := x"80";  -- 128, aproximadamente 50 %
-
-    constant V_EVADE : STD_LOGIC_VECTOR(7 downto 0)
-        := x"59";  -- 89, aproximadamente 35 %
-
-    constant V_SEARCH : STD_LOGIC_VECTOR(7 downto 0)
-        := x"4D";  -- 77, aproximadamente 30 %
-
-    constant V_FAST_CORRECTION : STD_LOGIC_VECTOR(7 downto 0)
-        := x"6E";  -- 110
-
-    --------------------------------------------------
-    -- Distancias y tiempos configurables.
-    --------------------------------------------------
-
-    constant D_STOP       : natural := 25;
-    constant D_CLEAR      : natural := 30;
-    constant D_SIDE_MIN   : natural := 10;
-
-    constant D_WALL_LOW   : natural := 12;
-    constant D_WALL_HIGH  : natural := 18;
-    constant D_WALL_END   : natural := 30;
-
-    constant D_GOAL_MIN   : natural := 20;
-    constant D_GOAL_MAX   : natural := 25;
-
-    constant TURN_MS      : natural := 500;
-    constant REVERSE_MS   : natural := 300;
-    constant EDGE_MS      : natural := 300;
-
-    -- 42 barridos de unos 240 ms = unos 10 s.
+    port (clk, reset : in std_logic;
+          light_detected : in std_logic_vector(3 downto 0);
+          distance_front, distance_left, distance_right, distance_back : in std_logic_vector(8 downto 0);
+          dist_valid, no_echo : in std_logic_vector(3 downto 0);
+          scan_done, motor_ready, timer_done, timer_busy : in std_logic;
+          command : out std_logic_vector(2 downto 0);
+          speed_left, speed_right : out std_logic_vector(7 downto 0);
+          timer_start, timer_cancel : out std_logic;
+          timer_duration_ms : out std_logic_vector(15 downto 0);
+          state_out : out std_logic_vector(3 downto 0));
+end entity;
+architecture rtl of robot_fsm is
+    -- Distancias medidas desde cada sensor (cm); calibrar en pista.
+    constant D_STOP : natural := 18;
+    constant D_CLEAR : natural := 22;
+    constant D_SIDE_MIN : natural := 8;
+    constant D_BACK_STOP : natural := 18;
+    constant D_WALL_LOW : natural := 10;
+    constant D_WALL_HIGH : natural := 14;
+    constant D_WALL_END : natural := 22;
+    constant TURN_MS : natural := 500;
+    constant REVERSE_MS : natural := 300;
+    constant EDGE_MS : natural := 300;
     constant MAX_EVASION_SCANS : natural := 42;
-
+    constant STALL_SCANS : natural := 10;
     constant MAX_RETRIES : natural := 3;
-
-    -- Maximo tiempo sin recibir un barrido completo.
-    -- 350 ms a 50 MHz.
-    constant WATCHDOG_CYCLES : positive := 17500000;
-
-    -- Patron de luz necesario para evaluar la meta.
-    -- Inicialmente solo se exige el LDR frontal.
-    constant GOAL_MASK : STD_LOGIC_VECTOR(3 downto 0)
-        := "0001";
-
-    constant GOAL_PATTERN : STD_LOGIC_VECTOR(3 downto 0)
-        := "0001";
-
-    --------------------------------------------------
-    -- Estados.
-    -- El orden define el codigo de state_out.
-    --------------------------------------------------
-
-    type state_type is (
-        INIT,
-        SEARCH_LIGHT,
-        FOLLOW_LIGHT,
-        CHECK_GOAL,
-        SELECT_DIRECTION,
-        TURN,
-        FOLLOW_WALL,
-        CLEAR_EDGE,
-        REACQUIRE_LIGHT,
-        RECOVERY,
-        GOAL,
-        STOP
-    );
-
-    signal state      : state_type := INIT;
-    signal next_state : state_type;
-
-    --------------------------------------------------
-    -- Senales internas.
-    --------------------------------------------------
-
-    signal cmd_int : STD_LOGIC_VECTOR(2 downto 0);
-
-    signal speed_l_int : STD_LOGIC_VECTOR(7 downto 0);
-    signal speed_r_int : STD_LOGIC_VECTOR(7 downto 0);
-
-    signal front_cm : natural range 0 to 511;
-    signal left_cm  : natural range 0 to 511;
-    signal right_cm : natural range 0 to 511;
-    signal back_cm  : natural range 0 to 511;
-
-    signal front_valid : boolean;
-    signal left_valid  : boolean;
-    signal right_valid : boolean;
-    signal back_valid  : boolean;
-
-    signal forward_safe : boolean;
-    signal reverse_safe : boolean;
-    signal turn_safe    : boolean;
-
-    signal left_clear  : boolean;
-    signal right_clear : boolean;
-
-    signal goal_candidate : boolean;
-
-    -- 1 = pared a la derecha.
-    -- 0 = pared a la izquierda.
-    signal wall_on_right : STD_LOGIC := '1';
-
-    signal wall_cm    : natural range 0 to 511;
-    signal wall_valid : boolean;
-
-    signal wall_seen : STD_LOGIC := '0';
-
-    signal edge_count : natural range 0 to 3 := 0;
-
-    signal state_scans : natural range 0 to 63 := 0;
-
-    signal evasion_scans : natural range 0 to 63 := 0;
-
-    signal aligned_scans : natural range 0 to 2 := 0;
-
+    constant WATCHDOG_CYCLES : positive := 17500000; -- 350 ms
+    constant GOAL_SCANS : natural := 6; -- ~1.44 s de barridos
+    -- Patron calibrable de llegada: frontal + ambos laterales, posterior oscuro.
+    -- No mide intensidad absoluta; no supone que el foco refleje ultrasonido.
+    -- Deshabilitar durante pruebas de evasion si es necesario.
+    constant ENABLE_GOAL : boolean := true;
+    constant GOAL_MASK : std_logic_vector(3 downto 0) := "1111";
+    constant GOAL_PATTERN : std_logic_vector(3 downto 0) := "0111";
+    constant CMD_STOP : std_logic_vector(2 downto 0) := "000";
+    constant CMD_FORWARD : std_logic_vector(2 downto 0) := "001";
+    constant CMD_BACKWARD : std_logic_vector(2 downto 0) := "010";
+    constant CMD_LEFT : std_logic_vector(2 downto 0) := "011";
+    constant CMD_RIGHT : std_logic_vector(2 downto 0) := "100";
+    constant V_FORWARD : natural := 115; -- 45 %
+    constant V_EVADE : natural := 89; -- 35 %
+    constant V_SEARCH : natural := 89; -- 35 %
+    constant V_SLOW : natural := 77; -- 30 %
+    constant V_FAST : natural := 110; -- 43 %
+    -- Los codigos coinciden con la version anterior del display.
+    type state_t is (INIT, SEARCH_LIGHT, FOLLOW_LIGHT, CHECK_GOAL,
+        SELECT_DIRECTION, TURN, FOLLOW_WALL, CLEAR_EDGE, REACQUIRE_LIGHT,
+        RECOVERY, GOAL, STOP);
+    signal state : state_t := INIT;
+    signal ns : state_t;
+    type dist_array is array(0 to 3) of natural range 0 to 511;
+    signal d, anchor : dist_array := (others=>511);
+    signal valid, anchor_valid : std_logic_vector(3 downto 0) := (others=>'0');
+    signal far_confirm : std_logic_vector(3 downto 0) := (others=>'0');
+    signal far_prev : std_logic_vector(3 downto 0) := (others=>'0');
+    signal front_safe, back_safe, turn_safe, left_clear, right_clear, goal_candidate : boolean;
+    signal wall_right : std_logic := '1';
+    signal wall_cm : natural range 0 to 511;
+    signal wall_ok, wall_far : boolean;
+    signal wall_seen : std_logic := '0';
+    signal edge_count : natural range 0 to 2 := 0;
+    signal state_scans, evasion_scans : natural range 0 to 63 := 0;
+    signal settled_scans : natural range 0 to 2 := 0;
+    signal wait_scans : natural range 0 to 6 := 0;
     signal retries : natural range 0 to MAX_RETRIES := 0;
-
-    signal scan_age : natural range
-        0 to WATCHDOG_CYCLES := WATCHDOG_CYCLES;
-
-    -- Control del temporizador.
-    signal timer_armed : STD_LOGIC := '0';
-    signal start_int   : STD_LOGIC;
-
-    signal turn_finished : STD_LOGIC := '0';
-
-    signal turn_scans : natural range 0 to 2 := 0;
-
-    -- Deteccion aproximada de falta de progreso.
-    signal progress_anchor : natural range 0 to 511 := 0;
-
-    signal stall_count : natural range 0 to 10 := 0;
-
-    signal good_progress : natural range 0 to 3 := 0;
-
+    signal age : natural range 0 to WATCHDOG_CYCLES := WATCHDOG_CYCLES;
+    signal armed, turn_finished : std_logic := '0';
+    signal stall_count : natural range 0 to STALL_SCANS := 0;
+    signal anchor_set, moving_entire_scan : std_logic := '0';
+    signal motion_class : std_logic_vector(2 downto 0) := CMD_STOP;
+    signal c : std_logic_vector(2 downto 0);
+    signal vl,vr : natural range 0 to 255;
+    signal start_int : std_logic;
+    function moving_state(s:state_t) return boolean is
+    begin return s=SEARCH_LIGHT or s=FOLLOW_LIGHT or s=TURN or s=FOLLOW_WALL or s=CLEAR_EDGE or s=REACQUIRE_LIGHT; end;
+    function evasive(s:state_t) return boolean is
+    begin return s=SELECT_DIRECTION or s=TURN or s=FOLLOW_WALL or s=CLEAR_EDGE or s=REACQUIRE_LIGHT; end;
 begin
-
-    --------------------------------------------------
-    -- Conversion de las distancias.
-    --------------------------------------------------
-
-    front_cm <= to_integer(unsigned(distance_front));
-    left_cm  <= to_integer(unsigned(distance_left));
-    right_cm <= to_integer(unsigned(distance_right));
-    back_cm  <= to_integer(unsigned(distance_back));
-
-    front_valid <= dist_valid(0) = '1' and
-                   front_cm >= 2 and front_cm <= 400;
-
-    left_valid <= dist_valid(1) = '1' and
-                  left_cm >= 2 and left_cm <= 400;
-
-    right_valid <= dist_valid(2) = '1' and
-                   right_cm >= 2 and right_cm <= 400;
-
-    back_valid <= dist_valid(3) = '1' and
-                  back_cm >= 2 and back_cm <= 400;
-
-    --------------------------------------------------
-    -- Condiciones de seguridad.
-    --------------------------------------------------
-
-    forward_safe <= front_valid and front_cm > D_STOP
-        and not (left_valid and left_cm < D_SIDE_MIN)
-        and not (right_valid and right_cm < D_SIDE_MIN);
-
-    reverse_safe <= back_valid and back_cm > D_STOP;
-
-    turn_safe <=
-        front_valid and left_valid and
-        right_valid and back_valid and
-        front_cm >= D_SIDE_MIN and
-        left_cm  >= D_SIDE_MIN and
-        right_cm >= D_SIDE_MIN and
-        back_cm  >= D_SIDE_MIN;
-
-    left_clear <= left_valid and left_cm >= D_CLEAR;
-
-    right_clear <= right_valid and right_cm >= D_CLEAR;
-
-    goal_candidate <=
-        (light_detected and GOAL_MASK) = GOAL_PATTERN
-        and front_valid
-        and front_cm >= D_GOAL_MIN
-        and front_cm <= D_GOAL_MAX;
-
-    wall_cm <= right_cm
-        when wall_on_right = '1'
-        else left_cm;
-
-    wall_valid <= right_valid
-        when wall_on_right = '1'
-        else left_valid;
-
-    --------------------------------------------------
-    -- Salidas de control.
-    --------------------------------------------------
-
-    command     <= cmd_int;
-    speed_left  <= speed_l_int;
-    speed_right <= speed_r_int;
-
-    state_out <= STD_LOGIC_VECTOR(
-        to_unsigned(state_type'pos(state), 4)
-    );
-
-    --------------------------------------------------
-    -- Control del temporizador externo.
-    --------------------------------------------------
-
-    timer_duration_ms <=
-        STD_LOGIC_VECTOR(to_unsigned(TURN_MS, 16))
-            when state = TURN else
-
-        STD_LOGIC_VECTOR(to_unsigned(REVERSE_MS, 16))
-            when state = RECOVERY else
-
-        STD_LOGIC_VECTOR(to_unsigned(EDGE_MS, 16))
-            when state = CLEAR_EDGE else
-
-        (others => '0');
-
-    start_int <= '1'
-        when (
-            (state = TURN and turn_finished = '0') or
-            state = CLEAR_EDGE or
-            state = RECOVERY
-        )
-        and timer_armed = '0'
-        and timer_busy = '0'
-        and motor_ready = '1'
-        and cmd_int /= CMD_STOP
-        and next_state = state
-        and reset = '0'
-        else '0';
-
-    timer_start <= start_int;
-
-    timer_cancel <= '1'
-        when next_state /= state or reset = '1'
-        else '0';
-
-    --------------------------------------------------
-    -- Logica combinacional de la FSM.
-    -- VHDL-2008: process(all).
-    --------------------------------------------------
-
+    d(0)<=to_integer(unsigned(distance_front)); d(1)<=to_integer(unsigned(distance_left));
+    d(2)<=to_integer(unsigned(distance_right)); d(3)<=to_integer(unsigned(distance_back));
+    GEN_VALID: for i in 0 to 3 generate
+        valid(i)<='1' when dist_valid(i)='1' and d(i)>=2 and d(i)<=400 else '0';
+    end generate;
+    -- Frente y atras siempre requieren una medicion valida para trasladarse.
+    -- En laterales, un pulso largo completo repetido permite solo interpretar
+    -- posible extremo de pared; nunca se usa para autorizar un giro.
+    front_safe <= valid(0)='1' and d(0)>D_STOP and
+        ((valid(1)='1' and d(1)>=D_SIDE_MIN) or ((state=FOLLOW_WALL or state=CLEAR_EDGE) and wall_right='0' and far_confirm(1)='1' and no_echo(1)='1')) and
+        ((valid(2)='1' and d(2)>=D_SIDE_MIN) or ((state=FOLLOW_WALL or state=CLEAR_EDGE) and wall_right='1' and far_confirm(2)='1' and no_echo(2)='1'));
+    back_safe <= valid(3)='1' and d(3)>D_BACK_STOP and
+        valid(1)='1' and valid(2)='1' and d(1)>=D_SIDE_MIN and d(2)>=D_SIDE_MIN;
+    turn_safe <= valid="1111" and d(0)>=D_SIDE_MIN and d(1)>=D_SIDE_MIN and d(2)>=D_SIDE_MIN and d(3)>=D_SIDE_MIN;
+    left_clear <= valid(1)='1' and d(1)>=D_CLEAR;
+    right_clear <= valid(2)='1' and d(2)>=D_CLEAR;
+    goal_candidate <= ENABLE_GOAL and light_detected(0)='1' and
+        (light_detected and GOAL_MASK)=GOAL_PATTERN;
+    wall_cm <= d(2) when wall_right='1' else d(1);
+    wall_ok <= valid(2)='1' when wall_right='1' else valid(1)='1';
+    wall_far <= (wall_ok and wall_cm>=D_WALL_END) or
+        (wall_right='1' and far_confirm(2)='1' and no_echo(2)='1') or (wall_right='0' and far_confirm(1)='1' and no_echo(1)='1');
+    command<=c; speed_left<=std_logic_vector(to_unsigned(vl,8)); speed_right<=std_logic_vector(to_unsigned(vr,8));
+    state_out<=std_logic_vector(to_unsigned(state_t'pos(state),4));
+    timer_duration_ms <= std_logic_vector(to_unsigned(TURN_MS,16)) when state=TURN else
+        std_logic_vector(to_unsigned(REVERSE_MS,16)) when state=RECOVERY else
+        std_logic_vector(to_unsigned(EDGE_MS,16)) when state=CLEAR_EDGE else (others=>'0');
+    start_int<='1' when (state=TURN or state=RECOVERY or state=CLEAR_EDGE) and
+        turn_finished='0' and armed='0' and timer_busy='0' and motor_ready='1' and
+        c/=CMD_STOP and ns=state and reset='0' else '0';
+    timer_start<=start_int;
+    timer_cancel<='1' when ns/=state or reset='1' else '0';
     process(all)
-
-        variable ns : state_type;
-
-        variable c : STD_LOGIC_VECTOR(2 downto 0);
-
-        variable vl : STD_LOGIC_VECTOR(7 downto 0);
-        variable vr : STD_LOGIC_VECTOR(7 downto 0);
-
+        variable nxt:state_t;
+        variable cmd:std_logic_vector(2 downto 0);
+        variable l,r:natural range 0 to 255;
     begin
-
-        ns := state;
-
-        -- Detencion predeterminada.
-        c  := CMD_STOP;
-        vl := V_STOP;
-        vr := V_STOP;
-
+        nxt:=state; cmd:=CMD_STOP; l:=0; r:=0;
         case state is
-
-            ------------------------------------------
-            -- Inicializacion.
-            ------------------------------------------
-
             when INIT =>
-
-                if scan_age < WATCHDOG_CYCLES then
-
-                    ns := SEARCH_LIGHT;
-
-                end if;
-
-            ------------------------------------------
-            -- Buscar o recuperar la fuente luminosa.
-            ------------------------------------------
-
+                if age<WATCHDOG_CYCLES then nxt:=SEARCH_LIGHT; end if;
             when SEARCH_LIGHT | REACQUIRE_LIGHT =>
-
-                if light_detected(0) = '1' then
-
-                    -- Esperar lecturas frescas despues
-                    -- de terminar la orientacion.
-                    if aligned_scans >= 2 then
-
-                        ns := FOLLOW_LIGHT;
-
+                if goal_candidate then nxt:=CHECK_GOAL;
+                elsif light_detected(0)='1' then
+                    if settled_scans>=2 then
+                        if front_safe then nxt:=FOLLOW_LIGHT;
+                        else nxt:=SELECT_DIRECTION; end if;
                     end if;
-
-                elsif state_scans >= MAX_EVASION_SCANS then
-
-                    ns := RECOVERY;
-
+                elsif state_scans>=MAX_EVASION_SCANS then nxt:=RECOVERY;
                 elsif turn_safe then
-
-                    if light_detected(1) = '1' and
-                       light_detected(2) = '0' then
-
-                        c := CMD_LEFT;
-
-                    else
-
-                        -- Busqueda por defecto a derecha.
-                        c := CMD_RIGHT;
-
-                    end if;
-
-                    vl := V_SEARCH;
-                    vr := V_SEARCH;
-
-                elsif state_scans >= 2 then
-
-                    ns := SELECT_DIRECTION;
-
-                end if;
-
-            ------------------------------------------
-            -- Seguimiento de la luz.
-            ------------------------------------------
-
+                    -- El LDR posterior cambia la estrategia: elegir el giro
+                    -- hacia el lado con mayor espacio cuando la luz esta atras.
+                    if light_detected(1)='1' and light_detected(2)='0' then cmd:=CMD_LEFT;
+                    elsif light_detected(2)='1' and light_detected(1)='0' then cmd:=CMD_RIGHT;
+                    elsif light_detected(3)='1' and d(1)>d(2) then cmd:=CMD_LEFT;
+                    else cmd:=CMD_RIGHT; end if;
+                    l:=V_SEARCH; r:=V_SEARCH;
+                elsif wait_scans>=2 then nxt:=SELECT_DIRECTION; end if;
             when FOLLOW_LIGHT =>
-
-                if not front_valid then
-
-                    if state_scans >= 6 then
-
-                        ns := RECOVERY;
-
-                    end if;
-
-                elsif front_cm <= D_STOP then
-
-                    if goal_candidate then
-
-                        ns := CHECK_GOAL;
-
-                    else
-
-                        ns := SELECT_DIRECTION;
-
-                    end if;
-
-                elsif not forward_safe then
-
-                    ns := SELECT_DIRECTION;
-
-                elsif stall_count >= 10 then
-
-                    ns := RECOVERY;
-
-                elsif light_detected(0) = '0' then
-
-                    ns := SEARCH_LIGHT;
-
+                if goal_candidate then nxt:=CHECK_GOAL;
+                elsif not front_safe then
+                    if valid(0)='1' and d(0)<=D_STOP then nxt:=SELECT_DIRECTION;
+                    elsif wait_scans>=2 then nxt:=SELECT_DIRECTION; end if;
+                elsif light_detected(0)/='1' then nxt:=SEARCH_LIGHT;
                 else
-
-                    c  := CMD_FORWARD;
-                    vl := V_FORWARD;
-                    vr := V_FORWARD;
-
-                    -- Correccion suave izquierda.
-                    if light_detected(1) = '1' and
-                       light_detected(2) = '0' and
-                       left_clear then
-
-                        vl := V_EVADE;
-
-                    -- Correccion suave derecha.
-                    elsif light_detected(2) = '1' and
-                          light_detected(1) = '0' and
-                          right_clear then
-
-                        vr := V_EVADE;
-
-                    end if;
-
+                    cmd:=CMD_FORWARD; l:=V_FORWARD; r:=V_FORWARD;
+                    if light_detected(1)='1' and light_detected(2)='0' and left_clear then l:=V_EVADE;
+                    elsif light_detected(2)='1' and light_detected(1)='0' and right_clear then r:=V_EVADE; end if;
                 end if;
-
-            ------------------------------------------
-            -- Confirmar llegada a la meta.
-            ------------------------------------------
-
             when CHECK_GOAL =>
-
+                -- No depende de un objeto a cierta distancia. Motores frenados
+                -- durante toda la confirmacion del patron de luz calibrado.
                 if not goal_candidate then
-
-                    if front_valid and front_cm > D_STOP then
-
-                        ns := FOLLOW_LIGHT;
-
-                    else
-
-                        ns := SELECT_DIRECTION;
-
-                    end if;
-
-                elsif state_scans >= 6 then
-
-                    -- Confirmacion sostenida superior
-                    -- a un segundo con el barrido nominal.
-                    ns := GOAL;
-
-                end if;
-
-            ------------------------------------------
-            -- Evaluar las rutas laterales.
-            ------------------------------------------
-
+                    if front_safe then nxt:=SEARCH_LIGHT; else nxt:=SELECT_DIRECTION; end if;
+                elsif state_scans>=GOAL_SCANS then nxt:=GOAL; end if;
             when SELECT_DIRECTION =>
-
-                -- Dos barridos para evaluar con
-                -- el carrito detenido.
-                if state_scans >= 2 then
-
-                    if turn_safe and
-                       (left_clear or right_clear) then
-
-                        ns := TURN;
-
-                    else
-
-                        ns := RECOVERY;
-
-                    end if;
-
+                if state_scans>=2 then
+                    if turn_safe and (left_clear or right_clear) then nxt:=TURN;
+                    else nxt:=RECOVERY; end if;
                 end if;
-
-            ------------------------------------------
-            -- Giro hacia el lado seleccionado.
-            ------------------------------------------
-
             when TURN =>
-
-                if turn_finished = '1' then
-
-                    -- Esperar nuevas mediciones despues
-                    -- del giro antes de avanzar.
-                    if turn_scans >= 2 then
-
-                        if forward_safe and
-                           front_cm >= D_CLEAR then
-
-                            ns := FOLLOW_WALL;
-
-                        else
-
-                            ns := RECOVERY;
-
-                        end if;
-
+                if turn_finished='1' then
+                    if settled_scans>=2 then
+                        if front_safe and d(0)>=D_CLEAR then nxt:=FOLLOW_WALL;
+                        else nxt:=RECOVERY; end if;
                     end if;
-
-                elsif timer_done = '1' then
-
-                    -- Detener hasta actualizar distancias.
-                    null;
-
-                elsif not turn_safe then
-
-                    ns := RECOVERY;
-
+                elsif timer_done='1' then null;
+                elsif not turn_safe then nxt:=RECOVERY;
                 else
-
-                    if wall_on_right = '1' then
-
-                        c := CMD_LEFT;
-
-                    else
-
-                        c := CMD_RIGHT;
-
-                    end if;
-
-                    vl := V_EVADE;
-                    vr := V_EVADE;
-
+                    if wall_right='1' then cmd:=CMD_LEFT; else cmd:=CMD_RIGHT; end if;
+                    l:=V_EVADE; r:=V_EVADE;
                 end if;
-
-            ------------------------------------------
-            -- Seguimiento del contorno de una pared.
-            ------------------------------------------
-
             when FOLLOW_WALL =>
-
-                if not front_valid or not wall_valid then
-
-                    if state_scans >= 6 then
-
-                        ns := RECOVERY;
-
-                    end if;
-
-                elsif front_cm <= D_STOP then
-
-                    if turn_safe then
-
-                        -- Otra cara del obstaculo.
-                        -- Se conserva el lado de rodeo.
-                        ns := TURN;
-
-                    else
-
-                        ns := RECOVERY;
-
-                    end if;
-
-                elsif not forward_safe or
-                      wall_cm < D_SIDE_MIN then
-
-                    ns := RECOVERY;
-
-                elsif edge_count >= 3 then
-
-                    ns := CLEAR_EDGE;
-
+                if not front_safe then
+                    if valid(0)='1' and d(0)<=D_STOP and turn_safe then nxt:=TURN;
+                    elsif wait_scans>=2 then nxt:=RECOVERY; end if;
+                elsif not wall_ok and not wall_far then
+                    if wait_scans>=2 then nxt:=RECOVERY; end if;
+                elsif edge_count>=2 and (wall_seen='1' or state_scans>=4) then nxt:=CLEAR_EDGE;
                 else
-
-                    c  := CMD_FORWARD;
-                    vl := V_EVADE;
-                    vr := V_EVADE;
-
-                    if wall_on_right = '1' then
-
-                        -- Pared a la derecha.
-
-                        if wall_cm < D_WALL_LOW and
-                           left_valid and
-                           left_cm >= D_SIDE_MIN then
-
-                            -- Alejarse hacia la izquierda.
-                            vl := V_SEARCH;
-                            vr := V_FAST_CORRECTION;
-
-                        elsif wall_cm > D_WALL_HIGH and
-                              wall_cm < D_WALL_END then
-
-                            -- Acercarse hacia la derecha.
-                            vl := V_FAST_CORRECTION;
-                            vr := V_SEARCH;
-
-                        end if;
-
-                    else
-
-                        -- Pared a la izquierda.
-
-                        if wall_cm < D_WALL_LOW and
-                           right_valid and
-                           right_cm >= D_SIDE_MIN then
-
-                            -- Alejarse hacia la derecha.
-                            vl := V_FAST_CORRECTION;
-                            vr := V_SEARCH;
-
-                        elsif wall_cm > D_WALL_HIGH and
-                              wall_cm < D_WALL_END then
-
-                            -- Acercarse hacia la izquierda.
-                            vl := V_SEARCH;
-                            vr := V_FAST_CORRECTION;
-
-                        end if;
-
+                    cmd:=CMD_FORWARD; l:=V_EVADE; r:=V_EVADE;
+                    if wall_ok and wall_cm<D_WALL_LOW then
+                        if wall_right='1' and valid(1)='1' and d(1)>=D_SIDE_MIN+2 then l:=V_SLOW; r:=V_FAST;
+                        elsif wall_right='0' and valid(2)='1' and d(2)>=D_SIDE_MIN+2 then l:=V_FAST; r:=V_SLOW; end if;
+                    elsif wall_ok and wall_cm>D_WALL_HIGH and wall_cm<D_WALL_END then
+                        if wall_right='1' then l:=V_FAST; r:=V_SLOW;
+                        else l:=V_SLOW; r:=V_FAST; end if;
                     end if;
-
                 end if;
-
-            ------------------------------------------
-            -- Avance adicional al superar un extremo.
-            ------------------------------------------
-
             when CLEAR_EDGE =>
-
-                if timer_done = '1' then
-
-                    ns := REACQUIRE_LIGHT;
-
-                elsif not forward_safe then
-
-                    if turn_safe then
-
-                        ns := TURN;
-
-                    else
-
-                        ns := RECOVERY;
-
-                    end if;
-
-                else
-
-                    c  := CMD_FORWARD;
-                    vl := V_EVADE;
-                    vr := V_EVADE;
-
-                end if;
-
-            ------------------------------------------
-            -- Recuperacion sin encoders.
-            ------------------------------------------
-
+                if timer_done='1' then nxt:=REACQUIRE_LIGHT;
+                elsif not front_safe then nxt:=SELECT_DIRECTION;
+                else cmd:=CMD_FORWARD; l:=V_EVADE; r:=V_EVADE; end if;
             when RECOVERY =>
-
-                if timer_done = '1' then
-
-                    ns := SELECT_DIRECTION;
-
-                elsif reverse_safe then
-
-                    c  := CMD_BACKWARD;
-                    vl := V_EVADE;
-                    vr := V_EVADE;
-
-                elsif timer_armed = '1' then
-
-                    -- El camino posterior se bloqueo
-                    -- durante el retroceso.
-                    ns := SELECT_DIRECTION;
-
-                elsif state_scans >= 2 then
-
-                    if turn_safe and
-                       (left_clear or right_clear) then
-
-                        ns := SELECT_DIRECTION;
-
-                    else
-
-                        ns := STOP;
-
-                    end if;
-
+                if timer_done='1' then nxt:=SELECT_DIRECTION;
+                elsif back_safe then cmd:=CMD_BACKWARD; l:=V_EVADE; r:=V_EVADE;
+                elsif armed='1' or state_scans>=2 then
+                    if turn_safe and (left_clear or right_clear) then nxt:=SELECT_DIRECTION;
+                    else nxt:=STOP; end if;
                 end if;
-
-            ------------------------------------------
-            -- Estados finales.
-            ------------------------------------------
-
-            when GOAL | STOP =>
-
-                null;
-
+            when GOAL | STOP => null;
         end case;
-
-        ------------------------------------------------
-        -- Limite acumulado de tiempo de evasion.
-        ------------------------------------------------
-
-        if (
-            state = SELECT_DIRECTION or
-            state = TURN or
-            state = FOLLOW_WALL or
-            state = CLEAR_EDGE or
-            state = REACQUIRE_LIGHT
-        ) and evasion_scans >= MAX_EVASION_SCANS then
-
-            ns := RECOVERY;
-
-        end if;
-
-        ------------------------------------------------
-        -- Limite de intentos de recuperacion.
-        ------------------------------------------------
-
-        if ns = RECOVERY and state /= RECOVERY and
-           retries >= MAX_RETRIES then
-
-            ns := STOP;
-
-        end if;
-
-        ------------------------------------------------
-        -- Watchdog de mediciones ultrasonicas.
-        ------------------------------------------------
-
-        if state /= INIT and state /= GOAL and
-           state /= STOP and
-           scan_age = WATCHDOG_CYCLES then
-
-            ns := STOP;
-
-        end if;
-
-        ------------------------------------------------
-        -- Detener durante cambios de estado.
-        ------------------------------------------------
-
-        if ns /= state then
-
-            c  := CMD_STOP;
-            vl := V_STOP;
-            vr := V_STOP;
-
-        end if;
-
-        if reset = '1' then
-
-            ns := INIT;
-            c  := CMD_STOP;
-            vl := V_STOP;
-            vr := V_STOP;
-
-        end if;
-
-        next_state  <= ns;
-        cmd_int     <= c;
-        speed_l_int <= vl;
-        speed_r_int <= vr;
-
+        if evasive(state) and evasion_scans>=MAX_EVASION_SCANS then nxt:=RECOVERY; end if;
+        if moving_state(state) and stall_count>=STALL_SCANS then nxt:=RECOVERY; end if;
+        if nxt=RECOVERY and state/=RECOVERY and retries>=MAX_RETRIES then nxt:=STOP; end if;
+        if state/=INIT and state/=GOAL and state/=STOP and age=WATCHDOG_CYCLES then nxt:=STOP; end if;
+        if reset='1' then nxt:=INIT; end if;
+        if nxt/=state or reset='1' then cmd:=CMD_STOP; l:=0; r:=0; end if;
+        ns<=nxt; c<=cmd; vl<=l; vr<=r;
     end process;
-
-    --------------------------------------------------
-    -- Registros y contadores de supervision.
-    --------------------------------------------------
-
     process(clk)
+        variable comparable:natural range 0 to 4;
+        variable changed:boolean;
     begin
         if rising_edge(clk) then
-
-            if reset = '1' then
-
-                state <= INIT;
-
-                wall_on_right <= '1';
-                wall_seen     <= '0';
-
-                edge_count    <= 0;
-                state_scans   <= 0;
-                evasion_scans <= 0;
-                aligned_scans <= 0;
-
-                retries <= 0;
-
-                scan_age <= WATCHDOG_CYCLES;
-
-                timer_armed   <= '0';
-                turn_finished <= '0';
-                turn_scans    <= 0;
-
-                progress_anchor <= 0;
-                stall_count     <= 0;
-                good_progress   <= 0;
-
+            if reset='1' then
+                state<=INIT; age<=WATCHDOG_CYCLES; state_scans<=0; evasion_scans<=0;
+                settled_scans<=0; wait_scans<=0; retries<=0; wall_right<='1';
+                wall_seen<='0'; edge_count<=0; armed<='0'; turn_finished<='0';
+                anchor<=(others=>511); anchor_valid<=(others=>'0'); anchor_set<='0';
+                stall_count<=0; moving_entire_scan<='0'; motion_class<=CMD_STOP;
+                far_prev<=(others=>'0'); far_confirm<=(others=>'0');
             else
-
-                state <= next_state;
-
-                --------------------------------------
-                -- Supervision de nuevos barridos.
-                --------------------------------------
-
-                if scan_done = '1' then
-
-                    scan_age <= 0;
-
-                elsif scan_age < WATCHDOG_CYCLES then
-
-                    scan_age <= scan_age + 1;
-
-                end if;
-
-                --------------------------------------
-                -- Tiempo transcurrido en cada estado.
-                --------------------------------------
-
-                if next_state /= state then
-
-                    state_scans <= 0;
-
-                elsif scan_done = '1' then
-
-                    if state_scans < 63 then
-
-                        state_scans <= state_scans + 1;
-
+                state<=ns;
+                if scan_done='1' then age<=0;
+                elsif age<WATCHDOG_CYCLES then age<=age+1; end if;
+                -- Solo dos pulsos largos completos en barridos consecutivos.
+                -- Un nuevo fallo o lectura valida elimina inmediatamente el permiso.
+                for i in 0 to 3 loop
+                    if no_echo(i)/='1' then far_confirm(i)<='0'; end if;
+                    if scan_done='1' then
+                        far_prev(i)<=no_echo(i);
+                        far_confirm(i)<=no_echo(i) and far_prev(i);
                     end if;
-
+                end loop;
+                if ns/=state then state_scans<=0; wait_scans<=0;
+                elsif scan_done='1' then
+                    if state_scans<63 then state_scans<=state_scans+1; end if;
+                    if c=CMD_STOP then
+                        if wait_scans<6 then wait_scans<=wait_scans+1; end if;
+                    else wait_scans<=0; end if;
                 end if;
-
-                --------------------------------------
-                -- Tiempo acumulado de evasion.
-                --------------------------------------
-
-                if state = SELECT_DIRECTION or
-                   state = TURN or
-                   state = FOLLOW_WALL or
-                   state = CLEAR_EDGE or
-                   state = REACQUIRE_LIGHT then
-
-                    if scan_done = '1' and
-                       evasion_scans < 63 then
-
-                        evasion_scans <= evasion_scans + 1;
-
-                    end if;
-
+                if not evasive(state) then evasion_scans<=0;
+                elsif scan_done='1' and evasion_scans<63 then evasion_scans<=evasion_scans+1; end if;
+                if state=SELECT_DIRECTION and ns=TURN then
+                    if left_clear and (not right_clear or d(1)>=d(2)) then wall_right<='1';
+                    else wall_right<='0'; end if;
+                end if;
+                if ns/=state then armed<='0'; turn_finished<='0';
                 else
-
-                    evasion_scans <= 0;
-
+                    if start_int='1' then armed<='1'; end if;
+                    if state=TURN and timer_done='1' then turn_finished<='1'; end if;
                 end if;
-
-                --------------------------------------
-                -- Seleccionar el lado del obstaculo.
-                --------------------------------------
-
-                if state = SELECT_DIRECTION and
-                   next_state = TURN then
-
-                    if left_clear and
-                       (not right_clear or left_cm >= right_cm) then
-
-                        -- Girar a la izquierda:
-                        -- la pared queda a la derecha.
-                        wall_on_right <= '1';
-
-                    else
-
-                        wall_on_right <= '0';
-
-                    end if;
-
+                -- Esperar dos fin de barrido estando detenido: el segundo
+                -- contiene mediciones iniciadas despues de detenerse.
+                if ns/=state or (state=TURN and timer_done='1') then settled_scans<=0;
+                elsif ((state=SEARCH_LIGHT or state=REACQUIRE_LIGHT) and light_detected(0)='1') or
+                    (state=TURN and turn_finished='1') then
+                    if scan_done='1' and settled_scans<2 then settled_scans<=settled_scans+1; end if;
+                else settled_scans<=0; end if;
+                if state/=FOLLOW_WALL or ns/=state then wall_seen<='0'; edge_count<=0;
+                elsif scan_done='1' then
+                    if wall_ok and wall_cm<D_WALL_END then wall_seen<='1'; edge_count<=0;
+                    elsif wall_far and front_safe then
+                        if edge_count<2 then edge_count<=edge_count+1; end if;
+                    else edge_count<=0; end if;
                 end if;
-
-                --------------------------------------
-                -- Confirmacion de orientacion luminosa.
-                --------------------------------------
-
-                if (
-                    state = SEARCH_LIGHT or
-                    state = REACQUIRE_LIGHT
-                ) and light_detected(0) = '1'
-                and next_state = state then
-
-                    if scan_done = '1' and aligned_scans < 2 then
-
-                        aligned_scans <= aligned_scans + 1;
-
-                    end if;
-
-                else
-
-                    aligned_scans <= 0;
-
+                if ns=RECOVERY and state/=RECOVERY and retries<MAX_RETRIES then retries<=retries+1; end if;
+                -- Atasco indirecto: comparar varias distancias respecto al
+                -- ancla durante un movimiento sostenido. Sin encoders no es
+                -- una prueba absoluta de inmovilidad. 10 barridos ~2.4 s.
+                if c=CMD_STOP or motor_ready/='1' or not moving_state(state) or ns/=state then
+                    moving_entire_scan<='0'; anchor_set<='0'; stall_count<=0;
+                elsif c/=motion_class then
+                    moving_entire_scan<='0'; anchor_set<='0'; stall_count<=0;
                 end if;
-
-                --------------------------------------
-                -- Control del temporizador.
-                --------------------------------------
-
-                if next_state /= state then
-
-                    timer_armed <= '0';
-
-                elsif start_int = '1' then
-
-                    timer_armed <= '1';
-
-                end if;
-
-                --------------------------------------
-                -- Confirmar finalizacion del giro.
-                --------------------------------------
-
-                if next_state /= state or state /= TURN then
-
-                    turn_finished <= '0';
-                    turn_scans <= 0;
-
-                elsif timer_done = '1' then
-
-                    turn_finished <= '1';
-                    turn_scans <= 0;
-
-                elsif turn_finished = '1' and
-                      scan_done = '1' and turn_scans < 2 then
-
-                    turn_scans <= turn_scans + 1;
-
-                end if;
-
-                --------------------------------------
-                -- Confirmacion del extremo de la pared.
-                --------------------------------------
-
-                if state /= FOLLOW_WALL or
-                   next_state /= state then
-
-                    wall_seen  <= '0';
-                    edge_count <= 0;
-
-                elsif scan_done = '1' then
-
-                    if wall_valid and wall_cm < D_WALL_END then
-
-                        wall_seen  <= '1';
-                        edge_count <= 0;
-
-                    elsif wall_seen = '1' and
-                          wall_valid and
-                          wall_cm >= D_WALL_END and
-                          forward_safe then
-
-                        if edge_count < 3 then
-
-                            edge_count <= edge_count + 1;
-
-                        end if;
-
-                    else
-
-                        edge_count <= 0;
-
-                    end if;
-
-                end if;
-
-                --------------------------------------
-                -- Deteccion aproximada de atasco.
-                --------------------------------------
-
-                if state = FOLLOW_LIGHT and
-                   cmd_int = CMD_FORWARD and
-                   speed_l_int = V_FORWARD and
-                   speed_r_int = V_FORWARD and
-                   motor_ready = '1' and
-                   front_valid and front_cm >= 30
-                   and front_cm <= 150 then
-
-                    if scan_done = '1' then
-
-                        if stall_count = 0 then
-
-                            progress_anchor <= front_cm;
-                            stall_count <= 1;
-
-                        elsif abs(
-                            integer(front_cm) -
-                            integer(progress_anchor)
-                        ) <= 2 then
-
-                            if stall_count < 10 then
-
-                                stall_count <= stall_count + 1;
-
-                            end if;
-
-                            good_progress <= 0;
-
-                        else
-
-                            if front_cm + 2 < progress_anchor then
-
-                                if good_progress < 3 then
-
-                                    good_progress <=
-                                        good_progress + 1;
-
+                if scan_done='1' then
+                    motion_class<=c;
+                    if c/=CMD_STOP and motor_ready='1' and moving_state(state) and ns=state then
+                        if moving_entire_scan='1' and c=motion_class then
+                            comparable:=0; changed:=false;
+                            for i in 0 to 3 loop
+                                if valid(i)='1' and anchor_valid(i)='1' then
+                                    comparable:=comparable+1;
+                                    if abs(integer(d(i))-integer(anchor(i)))>=3 then changed:=true; end if;
                                 end if;
-
-                                if good_progress >= 2 then
-
-                                    retries <= 0;
-
-                                end if;
-
-                            else
-
-                                good_progress <= 0;
-
-                            end if;
-
-                            progress_anchor <= front_cm;
-                            stall_count <= 1;
-
+                            end loop;
+                            if anchor_set='0' or comparable<2 or changed then
+                                anchor<=d; anchor_valid<=valid; anchor_set<='1'; stall_count<=0;
+                            elsif stall_count<STALL_SCANS then stall_count<=stall_count+1; end if;
                         end if;
-
-                    end if;
-
-                else
-
-                    stall_count   <= 0;
-                    good_progress <= 0;
-
+                        moving_entire_scan<='1';
+                    else moving_entire_scan<='0'; end if;
                 end if;
-
-                --------------------------------------
-                -- Contador de intentos de recuperacion.
-                --------------------------------------
-
-                if next_state = RECOVERY and
-                   state /= RECOVERY then
-
-                    if retries < MAX_RETRIES then
-
-                        retries <= retries + 1;
-
-                    end if;
-
-                end if;
-
             end if;
-
         end if;
     end process;
-
-end RTL;
+end architecture;
