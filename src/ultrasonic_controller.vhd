@@ -1,21 +1,6 @@
--- ============================================================================
--- ultrasonic_controller.vhd  -  6 sensores HC-SR04 (4 cardinales + 2 diagonales)
---
--- Puertos originales SIN CAMBIOS (los buses de 4 bits siguen siendo
--- frente/izq/der/atras). Los sensores diagonales se agregan AL FINAL de la
--- lista para no mover los cables del BDF:
---   FL = diagonal frontal-izquierdo (45 grados), FR = diagonal frontal-derecho.
---   diag_valid(0)/diag_no_echo(0) = FL ; diag_valid(1)/diag_no_echo(1) = FR.
---
--- Barrido secuencial (un sensor a la vez, sin interferencia entre ellos):
---   orden F, B, FL, R, L, FR (dos sensores vecinos nunca disparan seguidos).
---   G_MIN_INTERVAL_CYCLES = 2 000 000 (40 ms) -> barrido de ~240 ms, igual que
---   antes con 4 sensores. En la arena (<= 2 m) el eco regresa en < 12 ms.
---   Si aparecen lecturas fantasma, subir a 3 000 000 (60 ms, barrido 360 ms);
---   la FSM lo tolera (watchdog de 500 ms).
--- obstacle_detected(0) (LEDR4) se enciende tambien si un diagonal ve algo a
--- menos de D_DIAG_STOP con lectura valida.
--- ============================================================================
+-- ultrasonic_controller: 6 HC-SR04 leidos uno a la vez en el orden F, B, FL, R, L, FR
+-- (40 ms cada uno). scan_done marca el fin de cada barrido (~240 ms).
+-- FL y FR son los sensores diagonales a 45 grados.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -27,7 +12,6 @@ entity ultrasonic_controller is
           distance_front, distance_left, distance_right, distance_back : out std_logic_vector(8 downto 0);
           dist_valid, no_echo, obstacle_detected : out std_logic_vector(3 downto 0);
           busy, scan_done : out std_logic;
-          -- Sensores diagonales (nuevos, al final)
           echo_fl, echo_fr : in std_logic := '0';
           trig_fl, trig_fr : out std_logic;
           distance_fl, distance_fr : out std_logic_vector(8 downto 0);
@@ -38,7 +22,6 @@ architecture rtl of ultrasonic_controller is
     constant D_SIDE_MIN : natural := 8;
     constant D_BACK_STOP : natural := 18;
     constant D_DIAG_STOP : natural := 8;
-    -- Canales internos: 0 F, 1 L, 2 R, 3 B, 4 FL, 5 FR
     constant N : natural := 6;
     type seq_t is array(0 to N-1) of natural range 0 to N-1;
     constant SEQ : seq_t := (0, 3, 4, 2, 1, 5);   -- F, B, FL, R, L, FR

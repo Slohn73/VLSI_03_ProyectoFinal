@@ -1,3 +1,5 @@
+-- reset_control: reset comun de todos los bloques.
+-- Reset activo con SW0 abajo o el boton presionado; se libera tras 20 ms estables.
 library ieee;
 use ieee.std_logic_1164.all;
 entity reset_control is
@@ -11,7 +13,6 @@ architecture rtl of reset_control is
     signal cnt : natural range 0 to G_RELEASE_CYCLES-1 := 0;
 begin
     request_reset <= not btn_reset or not sw_habi;
-    -- Afirmacion asincrona, liberacion sincronizada y estable.
     process(clk, request_reset)
     begin
         if request_reset='1' then sync1<='1'; sync2<='1';

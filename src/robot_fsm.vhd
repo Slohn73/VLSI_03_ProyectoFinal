@@ -1,39 +1,6 @@
--- ============================================================================
--- robot_fsm.vhd  -  Version 4.3 (quinto LDR + ultrasonicos diagonales)
--- Robot movil seguidor de luz con evasion de obstaculos - DE10-Lite
---
--- Interfaz IDENTICA a la version 3: no hay que regenerar el simbolo .bsf
--- ni recablear robot_system.bdf. Los 12 estados y sus codigos (00..11) se
--- conservan, por lo que display_control no cambia.
---
--- Cambios principales respecto a V3 (detalle en docs/REVISION_V4.md):
---  1. Clasificacion por canal: valido / demasiado cerca (d=0, BLOQUEA) /
---     lejos confirmado (no_echo en 2 barridos) / desconocido.
---  2. Giro en el lugar con a lo sumo 1 canal desconocido y ningun canal
---     conocido < D_TURN_MIN (V3 exigia los 4 canales conocidos >= 8 cm).
---  3. Avance: solo exige el frente conocido y > D_STOP. Un lateral cercano
---     (< D_SIDE_MIN) no detiene: obliga a separarse de la pared.
---  4. Busqueda sin luz: giro limitado y despues exploracion hacia adelante;
---     la falta de luz no consume reintentos ni lleva a STOP.
---  5. Si no puede girar ni retroceder pero el frente esta libre, avanza
---     (CLEAR_EDGE) en lugar de quedar en STOP.
---  6. Lado de rodeo persistente; el LDR lateral encendido tiene prioridad;
---     RECOVERY cambia de lado; en una esquina con la pared ya abierta se
---     gira hacia ella (rodear el extremo).
---  7. TURN se repite en el mismo sentido mientras el frente siga bloqueado.
---  8. Tras un atasco se rodea (TURN->FOLLOW_WALL->CLEAR_EDGE) antes de volver
---     a la luz; el rodeo minimo crece con cada episodio sin progreso.
---  9. V4.2: la meta la decide UNICAMENTE el quinto LDR (goal_detected, poco
---     sensible). Con el frente bloqueado y luz al frente, CHECK_GOAL se acerca
---     despacio hasta D_GOAL_MIN para darle oportunidad de encenderse; si no
---     enciende, el objeto se esquiva como obstaculo.
--- 13. V4.3: dos ultrasonicos diagonales (FL, FR a 45 grados) cubren el punto
---     ciego entre el frente y los laterales: < D_DIAG_STOP bloquea el avance,
---     < D_DIAG_NEAR obliga a separarse y reduce la velocidad. Watchdog 500 ms.
--- 10. Atasco: solo frente y atras; ~1.9 s sin cambio con avance o giro
---     ordenado; no se reinicia por alternar 02<->01 (correccion V4.1).
--- 11. Histeresis: perder la luz frontal < 1 barrido no interrumpe el avance.
--- ============================================================================
+-- robot_fsm: maquina de estados de navegacion (12 estados).
+-- Busca y sigue la luz, rodea obstaculos, detecta atascos y declara la meta
+-- solo cuando el 5o LDR la confirma.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -44,12 +11,7 @@ entity robot_fsm is
           distance_front, distance_left, distance_right, distance_back : in std_logic_vector(8 downto 0);
           dist_valid, no_echo : in std_logic_vector(3 downto 0);
           scan_done, motor_ready, timer_done, timer_busy : in std_logic;
-          -- 5o LDR (meta), ya filtrado por light_detector.goal_detected.
-          -- Va al final de las entradas para no mover los cables del BDF.
           goal_detected : in std_logic := '0';
-          -- Ultrasonicos diagonales (de ultrasonic_controller), al final de las
-          -- entradas. bit 0 = FL (frontal-izquierdo), bit 1 = FR (frontal-derecho).
-          -- Sin conectar quedan como "desconocidos" y no afectan.
           distance_fl, distance_fr : in std_logic_vector(8 downto 0) := (others=>'1');
           diag_valid, diag_no_echo : in std_logic_vector(1 downto 0) := "00";
           command : out std_logic_vector(2 downto 0);
@@ -60,22 +22,11 @@ entity robot_fsm is
 end entity;
 
 architecture rtl of robot_fsm is
-    ---------------------------------------------------------------------------
-    -- Distancias (cm, medidas desde la cara de cada sensor). Calibrar en pista.
-    ---------------------------------------------------------------------------
+    -- Umbrales de distancia (cm, medidos desde la cara de cada sensor)
     constant D_STOP      : natural := 18; -- frente: detenerse
     constant D_CLEAR     : natural := 22; -- frente/lateral: espacio libre
     constant D_SIDE_MIN  : natural := 8;  -- lateral cercano: separarse de la pared
-    -- Girar en el lugar: una huella cuadrada de 20x20 cm con sensores en las caras
-    -- tiene esquinas a 14.1 cm del centro y caras a 10 cm; al girar, una esquina se
-    -- acerca hasta 4.1 cm mas que la lectura. 4.1 + 2 cm de margen ~ 6 cm.
-    -- RECALCULAR con la huella real: D_TURN_MIN >= (R_max - R_cara) + 2 cm.
-    constant D_TURN_MIN  : natural := 6;
-    -- Diagonales (45 grados, ~8 cm del centro). Un objeto que el diagonal mide
-    -- a d cm queda, en el peor caso del haz, a ~(5.7 + 0.87*d) cm del eje del
-    -- robot: con d = 8 la holgura lateral es de ~1-2 cm (roce inminente).
-    -- Con la pared a 10-14 cm al costado el diagonal mide ~17-23 cm, asi que
-    -- el seguimiento de pared no los dispara. Calibrar con la huella real.
+    constant D_TURN_MIN  : natural := 6;  -- minimo en cualquier sensor para girar en el lugar
     constant D_DIAG_STOP  : natural := 8;  -- diagonal: roce inminente, detenerse
     constant D_DIAG_CLEAR : natural := 10; -- diagonal: minimo para dar el frente por libre
     constant D_DIAG_NEAR  : natural := 12; -- diagonal: separarse y reducir velocidad
@@ -86,9 +37,7 @@ architecture rtl of robot_fsm is
     constant D_SLOW      : natural := 30; -- frente <= esto: limitar PWM
     constant D_GOAL_MIN  : natural := 8;  -- acercamiento al foco: no pasar de aqui
 
-    ---------------------------------------------------------------------------
-    -- Tiempos. Un barrido de 4 sensores dura ~240 ms.
-    ---------------------------------------------------------------------------
+    -- Tiempos (un barrido de 6 sensores dura ~240 ms)
     constant TURN_MS   : natural := 400;  -- pulso de giro (no es un angulo fijo)
     constant REVERSE_MS: natural := 400;  -- retroceso de escape
     constant EDGE_MS   : natural := 600;  -- avance para rebasar un extremo
@@ -114,20 +63,11 @@ architecture rtl of robot_fsm is
     constant APPROACH_SCANS    : natural := 12;  -- ~2.9 s maximo de acercamiento al foco
     constant WATCHDOG_CYCLES   : positive := 25000000; -- 500 ms sin scan_done (barrido de 6 sensores)
 
-    -- Pulso largo completo (>400 cm) repetido en 2 barridos = "lejos".
-    -- Sin flanco de ECHO / ECHO alto al iniciar nunca dan permiso.
     constant ALLOW_CONFIRMED_FAR : boolean := true;
 
-    ---------------------------------------------------------------------------
-    -- Meta: UNICAMENTE el quinto LDR (goal_detected). Se calibra poco sensible
-    -- para que solo encienda con el foco muy cerca. Se confirma GOAL_SCANS
-    -- barridos seguidos con el robot detenido.
-    ---------------------------------------------------------------------------
     constant ENABLE_GOAL : boolean := true;
 
-    ---------------------------------------------------------------------------
-    -- Comandos y velocidades (PWM de 8 bits)
-    ---------------------------------------------------------------------------
+    -- Comandos hacia motor_control y velocidades PWM (0-255)
     constant CMD_STOP     : std_logic_vector(2 downto 0) := "000";
     constant CMD_FORWARD  : std_logic_vector(2 downto 0) := "001";
     constant CMD_BACKWARD : std_logic_vector(2 downto 0) := "010";
@@ -146,14 +86,12 @@ architecture rtl of robot_fsm is
         RECOVERY, GOAL, STOP);
     signal state, ns : state_t := INIT;
 
-    -- Canales: 0 frente, 1 izq, 2 der, 3 atras, 4 FL (diag. izq), 5 FR (diag. der)
     type dist_array is array(0 to 5) of natural range 0 to 511;
     signal d, eff : dist_array := (others=>511);
     signal dv6, ne6 : std_logic_vector(5 downto 0);
     signal valid, close0, far_ok, known : std_logic_vector(5 downto 0);
     signal far_prev, far_confirm : std_logic_vector(5 downto 0) := (others=>'0');
     signal diag_block, front_blocked_f, diag_near_l, diag_near_r, diag_clear : boolean;
-    -- Lado del ultimo bloqueo por diagonal: girar al lado contrario y rodear.
     signal diag_hit_l, diag_hit_r : std_logic := '0';
     signal unk_count : natural range 0 to 4;
 
@@ -187,10 +125,7 @@ architecture rtl of robot_fsm is
     signal stall_hit : boolean;
     signal lost_scans : natural range 0 to 3 := 0; -- histeresis de perdida de luz frontal
     signal goal_count : natural range 0 to 15 := 0;
-    -- '1' tras un acercamiento sin 5o LDR: ese objeto no es el foco; no volver a
-    -- acercarse hasta rodearlo (REACQUIRE) o avanzar ~3 s hacia la luz.
     signal not_goal : std_logic := '0';
-    -- Detector de atasco (eje longitudinal: frente y atras)
     signal anchor_f, anchor_b : natural range 0 to 511 := 511;
     signal anchor_fv, anchor_bv : std_logic := '0';
     signal anchor_set, moving_entire_scan : std_logic := '0';
@@ -205,8 +140,6 @@ architecture rtl of robot_fsm is
         return s=SELECT_DIRECTION or s=TURN or s=FOLLOW_WALL or
                s=CLEAR_EDGE or s=REACQUIRE_LIGHT;
     end function;
-    -- Estados con movimiento hacia adelante o giro de busqueda: el detector de
-    -- atasco NO se reinicia al pasar entre ellos (p. ej. 02 <-> 01 por parpadeo).
     function stall_group(s : state_t) return boolean is
     begin
         return s=FOLLOW_LIGHT or s=SEARCH_LIGHT or s=REACQUIRE_LIGHT or s=FOLLOW_WALL;
@@ -216,17 +149,13 @@ architecture rtl of robot_fsm is
         return v=CMD_LEFT or v=CMD_RIGHT;
     end function;
 begin
-    ---------------------------------------------------------------------------
-    -- Clasificacion de cada canal ultrasonico
-    ---------------------------------------------------------------------------
     d(0)<=to_integer(unsigned(distance_front)); d(1)<=to_integer(unsigned(distance_left));
     d(2)<=to_integer(unsigned(distance_right)); d(3)<=to_integer(unsigned(distance_back));
     d(4)<=to_integer(unsigned(distance_fl));    d(5)<=to_integer(unsigned(distance_fr));
     dv6 <= diag_valid & dist_valid;  ne6 <= diag_no_echo & no_echo;
+    -- Clase de cada ultrasonico: valido, muy cerca, lejos confirmado o desconocido
     GEN_CLASS: for i in 0 to 5 generate
         valid(i)  <= '1' when dv6(i)='1' and d(i)>=2 and d(i)<=400 else '0';
-        -- hc_sr04_reader entrega d=0, valid=0, no_echo=0 cuando el pulso
-        -- completo equivale a < 2 cm: es un objeto pegado, no un fallo.
         close0(i) <= '1' when dv6(i)='0' and ne6(i)='0' and d(i)=0 else '0';
         far_ok(i) <= '1' when ALLOW_CONFIRMED_FAR and ne6(i)='1' and
                               far_confirm(i)='1' and d(i)=511 else '0';
@@ -244,7 +173,7 @@ begin
         unk_count <= n;
     end process;
 
-    -- Diagonales: solo cuentan con lectura conocida (sin eco no bloquea).
+    -- Condiciones de seguridad
     diag_block  <= (known(4)='1' and eff(4)<D_DIAG_STOP) or (known(5)='1' and eff(5)<D_DIAG_STOP);
     diag_near_l <= known(4)='1' and eff(4)<D_DIAG_NEAR;
     diag_near_r <= known(5)='1' and eff(5)<D_DIAG_NEAR;
@@ -253,13 +182,9 @@ begin
     front_blocked   <= front_blocked_f or diag_block;
     left_near  <= known(1)='1' and eff(1)<D_SIDE_MIN;
     right_near <= known(2)='1' and eff(2)<D_SIDE_MIN;
-    -- Avanzar o retroceder: solo exige el canal del eje de movimiento. Un lateral
-    -- cercano no detiene el avance: obliga a separarse de la pared (ver steer).
     front_safe  <= known(0)='1' and eff(0)>D_STOP and not diag_block;
     front_clear <= front_safe and eff(0)>=D_CLEAR and diag_clear;
     back_safe   <= known(3)='1' and eff(3)>D_BACK_STOP;
-    -- Girar en el lugar (chasis circular): ningun canal conocido demasiado
-    -- cerca y a lo sumo un canal desconocido.
     turn_safe <= unk_count<=1 and
         not (known(0)='1' and eff(0)<D_TURN_MIN) and not (known(1)='1' and eff(1)<D_TURN_MIN) and
         not (known(2)='1' and eff(2)<D_TURN_MIN) and not (known(3)='1' and eff(3)<D_TURN_MIN) and
@@ -277,9 +202,6 @@ begin
     wall_min   <= WALL_MIN_BASE + WALL_MIN_STEP*evade_count;
     stall_hit  <= stall_count>=STALL_SCANS;
 
-    ---------------------------------------------------------------------------
-    -- Salidas hacia los otros bloques
-    ---------------------------------------------------------------------------
     command <= c;
     speed_left  <= std_logic_vector(to_unsigned(vl,8));
     speed_right <= std_logic_vector(to_unsigned(vr,8));
@@ -288,24 +210,19 @@ begin
                          std_logic_vector(to_unsigned(REVERSE_MS,16)) when state=RECOVERY else
                          std_logic_vector(to_unsigned(EDGE_MS,16))    when state=CLEAR_EDGE else
                          (others=>'0');
-    -- El temporizador arranca solo cuando motor_control confirma la orden.
     start_int <= '1' when (state=TURN or state=RECOVERY or state=CLEAR_EDGE) and
                  turn_finished='0' and armed='0' and timer_busy='0' and
                  motor_ready='1' and c/=CMD_STOP and ns=state and reset='0' else '0';
     timer_start  <= start_int;
     timer_cancel <= '1' when ns/=state or retrig='1' or reset='1' else '0';
 
-    ---------------------------------------------------------------------------
     -- Logica combinacional: siguiente estado, comando y velocidades
-    ---------------------------------------------------------------------------
     process(all)
         variable nxt : state_t;
         variable cmd : std_logic_vector(2 downto 0);
         variable l, r : natural range 0 to 255;
         variable rt : std_logic;
         variable cap : boolean;
-        -- Separarse de un lateral o diagonal cercano tiene prioridad sobre
-        -- cualquier otra correccion.
         procedure steer_away is
             variable nl, nr : boolean;
         begin
@@ -325,7 +242,6 @@ begin
                 if light_detected(0)='1' then
                     if front_clear then nxt := FOLLOW_LIGHT;
                     elsif front_blocked then
-                        -- luz al frente y algo cerca: puede ser el foco
                         if not_goal='0' and front_blocked_f and not diag_block then nxt := CHECK_GOAL;
                         else nxt := SELECT_DIRECTION; end if;
                     elsif wait_scans>=2 then nxt := SELECT_DIRECTION;
@@ -333,7 +249,6 @@ begin
                 elsif state=REACQUIRE_LIGHT and search_spin>=REACQ_SPIN_SCANS then
                     nxt := SEARCH_LIGHT;
                 elsif explore='1' then
-                    -- Exploracion: avanzar un tramo para cambiar de punto de vista.
                     if front_clear then cmd := CMD_FORWARD; l := V_SEARCH; r := V_SEARCH; steer_away;
                     elsif front_blocked or wait_scans>=2 then nxt := SELECT_DIRECTION;
                     end if;
@@ -342,10 +257,8 @@ begin
                     elsif light_detected(2)='1' and light_detected(1)='0' then cmd := CMD_RIGHT;
                     elsif light_detected(1)='1' then cmd := CMD_LEFT;
                     elsif light_detected(3)='1' then
-                        -- Luz atras: girar hacia el lado con mas espacio.
                         if space_l>space_r then cmd := CMD_LEFT; else cmd := CMD_RIGHT; end if;
                     elsif state=REACQUIRE_LIGHT then
-                        -- Tras rodear, la luz suele quedar del lado del obstaculo.
                         if wall_right='1' then cmd := CMD_RIGHT; else cmd := CMD_LEFT; end if;
                     else cmd := CMD_RIGHT;
                     end if;
@@ -355,29 +268,21 @@ begin
 
             when FOLLOW_LIGHT =>
                 if front_blocked then
-                    -- Luz al frente y algo cerca: puede ser el foco (CHECK_GOAL se
-                    -- acerca y lo comprueba con el 5o LDR); si no hay luz, obstaculo.
                     if light_detected(0)='1' and not_goal='0' and front_blocked_f and not diag_block then
                         nxt := CHECK_GOAL;
                     else nxt := SELECT_DIRECTION; end if;
                 elsif not front_safe then
-                    -- Frente desconocido: detenerse y reevaluar.
                     if wait_scans>=2 then nxt := SELECT_DIRECTION; end if;
                 elsif light_detected(0)='0' and lost_scans>=2 then nxt := SEARCH_LIGHT;
                 else
                     cmd := CMD_FORWARD; l := V_FORWARD; r := V_FORWARD;
-                    -- Corregir hacia el LDR lateral encendido...
                     if light_detected(1)='1' and light_detected(2)='0' then l := V_SLOW;
                     elsif light_detected(2)='1' and light_detected(1)='0' then r := V_SLOW;
                     end if;
-                    steer_away; -- ...salvo que un lateral este demasiado cerca.
+                    steer_away; -- alejarse de una pared cercana tiene prioridad
                 end if;
 
             when CHECK_GOAL =>
-                -- 1) 5o LDR encendido: detenido, confirmar GOAL_SCANS barridos.
-                -- 2) Si no: acercarse despacio en linea recta hasta D_GOAL_MIN
-                --    (maximo APPROACH_SCANS). Si no enciende, es un obstaculo
-                --    iluminado: se esquiva (SELECT_DIRECTION) o se busca la luz.
                 if goal_now then
                     if goal_count>=GOAL_SCANS then nxt := GOAL; end if;
                 elsif scan_done='1' and light_detected(0)='0' then
@@ -417,8 +322,6 @@ begin
 
             when FOLLOW_WALL =>
                 if front_blocked then
-                    -- Esquina: si el lado de la pared ya esta abierto se gira hacia el
-                    -- (rodear el extremo); si no, se sigue girando hacia el lado libre.
                     if turn_safe then nxt := TURN; else nxt := SELECT_DIRECTION; end if;
                 elsif not front_safe then
                     if wait_scans>=2 then nxt := SELECT_DIRECTION; end if;
@@ -468,11 +371,9 @@ begin
                 end if;
         end case;
 
-        -- Supervisores globales
+        -- Supervisores globales (tienen prioridad sobre el estado)
         if evasive(state) and evasion_scans>=MAX_EVASION_SCANS then nxt := RECOVERY; end if;
         if stall_hit then nxt := RECOVERY; end if;
-        -- 5o LDR encendido en cualquier estado de movimiento: verificar meta
-        -- (tiene prioridad sobre el atasco: puede estar tocando el foco).
         if goal_now and (state=SEARCH_LIGHT or state=FOLLOW_LIGHT or state=REACQUIRE_LIGHT or
                          state=FOLLOW_WALL or state=CLEAR_EDGE) then
             nxt := CHECK_GOAL;
@@ -480,7 +381,7 @@ begin
         if nxt=RECOVERY and state/=RECOVERY and state/=STOP and retries>=MAX_RETRIES then nxt := STOP; end if;
         if state/=INIT and state/=GOAL and state/=STOP and age=WATCHDOG_CYCLES then nxt := STOP; end if;
 
-        -- Limitar velocidad con lecturas dudosas o cerca de un objeto.
+        -- Limitar el PWM con lecturas dudosas o cerca de un objeto
         if cmd=CMD_FORWARD then
             cap := valid(0)='0' or valid(1)='0' or valid(2)='0' or eff(0)<=D_SLOW or diag_near_l or diag_near_r;
         elsif cmd/=CMD_STOP then
@@ -504,9 +405,7 @@ begin
         ns <= nxt; c <= cmd; vl <= l; vr <= r; retrig <= rt;
     end process;
 
-    ---------------------------------------------------------------------------
-    -- Registros
-    ---------------------------------------------------------------------------
+    -- Registros: estado, contadores, lado de rodeo y detector de atasco
     process(clk)
         variable comparable, changed : boolean;
         variable flip : boolean;
@@ -528,11 +427,10 @@ begin
                 state <= ns;
                 flip := false;
 
-                -- Watchdog del barrido ultrasonico
                 if scan_done='1' then age<=0;
                 elsif age<WATCHDOG_CYCLES then age<=age+1; end if;
 
-                -- "Lejos" solo con dos pulsos largos en barridos consecutivos.
+                -- Lejos confirmado: sin eco en dos barridos seguidos
                 for i in 0 to 5 loop
                     if ne6(i)/='1' then far_confirm(i)<='0'; end if;
                     if scan_done='1' then
@@ -541,7 +439,6 @@ begin
                     end if;
                 end loop;
 
-                -- Contadores por estado
                 if ns/=state then state_scans<=0; wait_scans<=0;
                 elsif scan_done='1' then
                     if state_scans<127 then state_scans<=state_scans+1; end if;
@@ -552,7 +449,6 @@ begin
                 if not evasive(state) then evasion_scans<=0;
                 elsif scan_done='1' and evasion_scans<127 then evasion_scans<=evasion_scans+1; end if;
 
-                -- Temporizador de maniobra y repeticion de giro
                 if ns/=state or retrig='1' then armed<='0'; turn_finished<='0';
                 else
                     if start_int='1' then armed<='1'; end if;
@@ -565,11 +461,7 @@ begin
                     settled_scans<=settled_scans+1;
                 end if;
 
-                -- Lado de rodeo (wall_right='1': obstaculo a la derecha, girar a la izquierda)
-                -- Prioridad: lado con LDR encendido y libre; si no, lado bloqueado del
-                -- episodio; si no hay bloqueo, el lado con mas espacio.
                 if state=SELECT_DIRECTION and ns=TURN and (diag_hit_l='1' or diag_hit_r='1') then
-                    -- Bloqueo por diagonal: girar al lado contrario al obstaculo.
                     if diag_hit_l='1' then wall_right<='0'; else wall_right<='1'; end if;
                     side_locked<='1';
                 elsif state=SELECT_DIRECTION and ns=TURN then
@@ -583,19 +475,15 @@ begin
                 if state=FOLLOW_WALL and ns=TURN and wall_known and wall_cm>=D_WALL_END then
                     flip := true;
                 end if;
-                -- Nuevo bloqueo o atasco mientras se aproxima: contar episodios sin progreso.
                 if (ns=SELECT_DIRECTION and (state=FOLLOW_LIGHT or state=SEARCH_LIGHT or state=REACQUIRE_LIGHT))
                    or (stall_hit and state/=RECOVERY) then
                     if evade_count>=MAX_EVADES-1 then evade_count<=0; flip := true;
                     else evade_count<=evade_count+1; end if;
                 end if;
-                -- RECOVERY: el intento fallo; probar por el otro lado (salvo que el
-                -- lado lo haya decidido un diagonal).
                 if ns=RECOVERY and state/=RECOVERY and side_locked='1' and
                    diag_hit_l='0' and diag_hit_r='0' then flip := true; end if;
                 if flip then wall_right<=not wall_right; end if;
 
-                -- Seguimiento de pared: deteccion de extremo
                 if state/=FOLLOW_WALL or ns/=state then wall_seen<='0'; edge_count<=0; wall_unk<=0;
                 elsif scan_done='1' then
                     if wall_known and wall_cm<D_WALL_END then
@@ -603,13 +491,11 @@ begin
                     elsif wall_known then
                         if edge_count<3 then edge_count<=edge_count+1; end if; wall_unk<=0;
                     else
-                        -- Lateral sin eco util (esquina inclinada): tras 3 barridos se trata como extremo.
                         if wall_unk<3 then wall_unk<=wall_unk+1; end if;
                         if wall_unk>=2 then edge_count<=2; end if;
                     end if;
                 end if;
 
-                -- Busqueda: giro limitado y exploracion
                 if not (state=SEARCH_LIGHT or state=REACQUIRE_LIGHT) or ns/=state then
                     search_spin<=0; explore<='0'; explore_cnt<=0;
                 elsif scan_done='1' then
@@ -624,13 +510,10 @@ begin
                     end if;
                 end if;
 
-                -- Acercamiento al foco sin 5o LDR: recordar que no era el foco.
                 if state=CHECK_GOAL and ns/=CHECK_GOAL and ns/=GOAL then not_goal<='1';
                 elsif ns=REACQUIRE_LIGHT and state/=REACQUIRE_LIGHT then not_goal<='0';
                 end if;
 
-                -- Bloqueo por diagonal (el frontal no ve el objeto): recordar el lado y
-                -- obligar a rodear antes de volver a la luz, como tras un atasco.
                 if ns=SELECT_DIRECTION and state/=SELECT_DIRECTION and diag_block and not front_blocked_f then
                     if known(4)='1' and eff(4)<D_DIAG_STOP then diag_hit_l<='1'; diag_hit_r<='0';
                     else diag_hit_l<='0'; diag_hit_r<='1'; end if;
@@ -638,7 +521,6 @@ begin
                     diag_hit_l<='0'; diag_hit_r<='0';
                 end if;
 
-                -- Escape de atasco: obliga a rodear antes de volver a la luz.
                 if stall_hit or (evasive(state) and evasion_scans>=MAX_EVASION_SCANS) or
                    (ns=SELECT_DIRECTION and state/=SELECT_DIRECTION and diag_block and not front_blocked_f) then
                     stall_escape<='1';
@@ -646,7 +528,6 @@ begin
                     stall_escape<='0';   -- rodeo completado
                 end if;
 
-                -- Reintentos y reinicios automaticos
                 if state=STOP and ns/=STOP then
                     auto_restarts<=auto_restarts+1; retries<=0; evade_count<=0; side_locked<='0';
                     stall_escape<='0'; not_goal<='0'; diag_hit_l<='0'; diag_hit_r<='0';
@@ -664,7 +545,6 @@ begin
                 if state/=FOLLOW_LIGHT or ns/=state or light_detected(0)='1' then lost_scans<=0;
                 elsif scan_done='1' and lost_scans<3 then lost_scans<=lost_scans+1; end if;
 
-                -- Meta
                 if state/=CHECK_GOAL or ns/=CHECK_GOAL then goal_count<=0;
                 elsif scan_done='1' then
                     if goal_now then
@@ -672,9 +552,7 @@ begin
                     else goal_count<=0; end if;   -- confirmacion consecutiva
                 end if;
 
-                -- Atasco: movimiento ordenado (avance o giro) sin cambio en frente
-                -- ni atras. Se mantiene al pasar entre estados del grupo (02/01/08/06)
-                -- y se reinicia al salir del grupo (TURN, RECOVERY, STOP, ...).
+                -- Atasco: con movimiento ordenado, ni el frente ni el atras cambian
                 if not (stall_group(state) and stall_group(ns)) then
                     moving_entire_scan<='0'; anchor_set<='0'; stall_count<=0;
                 elsif scan_done='1' and c/=CMD_STOP and motor_ready='1' then
@@ -695,8 +573,6 @@ begin
                     end if;
                     moving_entire_scan<='1';
                 end if;
-                -- Progreso real: ~3 s seguidos avanzando hacia la luz con cambios de
-                -- distancia. Libera presupuestos y el lado de rodeo.
                 if state/=FOLLOW_LIGHT or ns/=state then progress_cnt<=0; progress_scans<=0;
                 elsif scan_done='1' and c=CMD_FORWARD then
                     if progress_scans>=PROGRESS_LEN-1 and progress_cnt>=PROGRESS_NEEDED then

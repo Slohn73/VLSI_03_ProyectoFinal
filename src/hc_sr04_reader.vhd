@@ -1,23 +1,5 @@
--- ============================================================================
--- hc_sr04_reader.vhd  -  lector individual HC-SR04 (instanciado 4 veces por
--- ultrasonic_controller). Interfaz IDENTICA a la version anterior.
---
--- Cambio 1 (timing): la distancia ya no se calcula con cnt/2900 (divisor
---   combinacional de 21 bits entre registros a 50 MHz). Se usa un preescalador
---   que incrementa un contador de centimetros cada 2900 ciclos (58 us).
---   El resultado es exactamente floor(ciclos/2900), igual que antes.
--- Cambio 2 (coherencia): si ECHO subio tras el disparo y sigue alto al llegar
---   a MAX_PULSE (40 ms), el sensor SI respondio pero no hubo eco dentro de
---   400 cm: se reporta d=511, valid=0, no_echo=1 (antes no_echo=0). Un ECHO
---   atascado en alto se detecta en la siguiente lectura (ECHO alto al iniciar)
---   y da no_echo=0, por lo que nunca acumula dos confirmaciones seguidas.
---
--- Codificacion de salida:
---   2..400 cm, valid=1, no_echo=0 : medicion valida
---   d=0,       valid=0, no_echo=0 : pulso completo < 2 cm (objeto pegado)
---   d=511,     valid=0, no_echo=1 : sin eco dentro del alcance (> 400 cm)
---   d=511,     valid=0, no_echo=0 : desconocido (sin flanco o ECHO alto al iniciar)
--- ============================================================================
+-- hc_sr04_reader: lector de un HC-SR04 (TRIG de 10 us, 1 cm cada 58 us de ECHO).
+-- Salida: 2-400 cm valida | d=0 muy cerca | no_echo=1 sin eco en 400 cm | d=511 desconocida.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -63,7 +45,6 @@ begin
                         if start = '1' then
                             if es = '0' then state <= TRIGGER;
                             else
-                                -- ECHO ya alto antes de disparar: fallo o atasco.
                                 d <= 511; v <= '0'; ne <= '0'; dn <= '1';
                             end if;
                         end if;
@@ -76,20 +57,17 @@ begin
                         if es = '1' then
                             cnt <= 1; sub <= 1; cm <= 0; state <= MEASURE_ECHO;
                         elsif cnt = WAIT_CYCLES-1 then
-                            -- Sin flanco: sensor ausente, sin alimentacion o fallo.
                             d <= 511; v <= '0'; ne <= '0'; dn <= '1'; state <= IDLE;
                         else cnt <= cnt+1; end if;
 
                     when MEASURE_ECHO =>
                         if es = '0' then
-                            -- Pulso completo: cm = floor(ciclos / 2900).
                             v <= '0'; ne <= '0'; d <= 511;
                             if cm < 2 then d <= 0;
                             elsif cm <= MAX_CM then d <= cm; v <= '1';
                             else ne <= '1'; end if;
                             dn <= '1'; state <= IDLE;
                         elsif cnt = MAX_PULSE then
-                            -- Respondio pero no regreso eco en 40 ms: fuera de alcance.
                             d <= 511; v <= '0'; ne <= '1'; dn <= '1'; state <= IDLE;
                         else
                             cnt <= cnt+1;

@@ -1,3 +1,5 @@
+-- display_control: HEX5-HEX4 duty izquierdo, HEX3-HEX2 duty derecho, HEX1-HEX0 estado.
+-- LEDR0-3 luz, LEDR4-7 obstaculos, LEDR8 evasion/recuperacion, LEDR9 meta.
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;

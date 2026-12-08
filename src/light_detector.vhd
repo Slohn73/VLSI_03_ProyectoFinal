@@ -1,13 +1,5 @@
--- ============================================================================
--- light_detector.vhd  -  4 LDR de navegacion + 5o LDR de meta
---
--- Los puertos originales (ldr_in, light_detected) no cambian. Se agregan al
--- FINAL de cada lista, para no mover los cables del BDF:
---   ldr_goal_in   : DO del 5o modulo LDR (meta). PIN_W11, JP1 pin 22.
---   goal_detected : '1' cuando el 5o LDR ve luz (sincronizado y filtrado).
--- El 5o LDR se calibra POCO sensible (potenciometro) para que solo se active
--- con el foco muy cerca; va al frente, dentro de un tubo opaco.
--- ============================================================================
+-- light_detector: sincroniza y filtra (10 ms) los 4 LDR de navegacion y el 5o LDR de meta.
+-- light_detected: bit 0 frente, 1 izquierda, 2 derecha, 3 atras. goal_detected: 5o LDR.
 library ieee;
 use ieee.std_logic_1164.all;
 entity light_detector is
@@ -18,8 +10,6 @@ entity light_detector is
           goal_detected : out std_logic);               -- 5o LDR filtrado
 end entity;
 architecture rtl of light_detector is
-    -- bit 0 frontal, 1 izquierda, 2 derecha, 3 posterior; bit 4 = LDR de meta.
-    -- 1 invierte DO (activo en bajo); ajustar segun prueba real.
     constant ACTIVE_LOW : std_logic_vector(4 downto 0) := "11111";
     constant FILTER_CYCLES : positive := 500000; -- 10 ms a 50 MHz
     signal s1,s2 : std_logic_vector(4 downto 0) := ACTIVE_LOW;

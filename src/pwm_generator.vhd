@@ -1,14 +1,4 @@
--- ============================================================================
--- pwm_generator.vhd  -  PWM de 8 bits para dos motores. Interfaz IDENTICA.
---
--- Cambio (timing y exactitud): el periodo es 255*STEP ciclos, con
---   STEP = round(CLK_FREQ_HZ / (PWM_FREQ_HZ*255)) = 10 para 50 MHz y 20 kHz.
---   Periodo = 2550 ciclos -> 19.61 kHz (>= 18 kHz exigidos).
---   Umbral = duty*STEP: multiplicacion por constante, sin divisor.
---   duty=0 -> siempre 0; duty=255 -> siempre 1; cada LSB = 0.39 % exacto.
---   Antes: periodo 2500 y umbral (duty*2500+127)/255 (divisor combinacional).
--- El umbral se actualiza solo al final de cada periodo (sin pulsos cortados).
--- ============================================================================
+-- pwm_generator: PWM de 8 bits a 19.6 kHz (periodo de 2550 ciclos, umbral = duty * 10).
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;

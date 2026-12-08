@@ -1,3 +1,5 @@
+-- motor_control: traduce el comando de la FSM a las senales del TB6612FNG.
+-- Freno en STOP y 30 ms de tiempo muerto al invertir el sentido de una rueda.
 library ieee;
 use ieee.std_logic_1164.all;
 entity motor_control is
@@ -43,7 +45,6 @@ begin
                 if quiet<DEAD_CYCLES then quiet<=quiet+1; end if;
                 ready<='1'; applied<=command;
             elsif (dl/=last_l or dr/=last_r) and quiet<DEAD_CYCLES then
-                -- Ambas ruedas frenadas hasta completar la pausa.
                 a1<='1'; a2<='1'; b1<='1'; b2<='1'; en<='1';
                 l<=(others=>'0'); r<=(others=>'0'); ready<='0'; quiet<=quiet+1;
             else
