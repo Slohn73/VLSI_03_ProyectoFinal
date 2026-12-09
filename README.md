@@ -26,3 +26,25 @@ El robot está diseñado para desplazarse dentro de una arena de 1 m x 1.7 m con
 * **Lenguaje de Descripción de Hardware:** VHDL
 * **Síntesis y Simulación:** Quartus Prime Lite
 * **Control de Versiones:** Git y GitHub
+
+---
+
+## Instrucciones para reproducir el proyecto
+
+### 1. Clonar el repositorio
+Descargar el proyecto ejecutando:
+
+```bash
+git clone https://github.com/Slohn73/VLSI_03_ProyectoFinal
+```
+
+### 2. Compilar y programar la FPGA en Quartus Prime Lite
+1. Abrir **Quartus Prime Lite** y seleccionar **File > Open Project...** para cargar el archivo `.qpf`.
+2. En el panel **Project Navigator**, verificar que todos los archivos fuente en VHDL de `src/` estén cargados y que la entidad principal esté definida como *Top-Level Entity*.
+3. Ejecutar la compilación completa en **Processing > Start Compilation** para generar el archivo de programación (`.pof`).
+4. Conectar la tarjeta FPGA por USB, abre **Tools > Programmer**, verifica que aparezca el archivo `.pof` generado y presiona **Start** para cargar el diseño en la memoria de la tarjeta.
+
+### 3. Montaje y calibración en hardware
+1. Realizar las conexiones físicas entre la FPGA, los 5 sensores de luz (LDR), los 6 sensores ultrasónicos (HC-SR04), el driver de puente H y los motores DC.
+2. Verificar que la alimentación de potencia de los motores esté separada de los niveles lógicos de 3.3 V de la FPGA, manteniendo una tierra común (`GND`).
+3. Calibrar los potenciómetros de los módulos LDR bajo la iluminación del entorno de prueba para evitar falsas detecciones con luz ambiental antes de iniciar el recorrido en la arena.
