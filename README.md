@@ -29,6 +29,19 @@ El robot está diseñado para desplazarse dentro de una arena de 1 m x 1.7 m con
 
 ---
 
+## Estructura del repositorio
+
+```text
+├── src/                      # Códigos fuente en VHDL de los módulos del robot
+├── docs/            # Diagramas, datasheets y reporte
+├── Robot_Movil_Proyecto.qpf  # Archivo principal del proyecto en Quartus Prime Lite
+├── Robot_Movil_Proyecto.qsf  # Configuración del proyecto y asignación de pines de la FPGA
+├── .gitignore                # Exclusión de archivos temporales y de compilación
+└── README.md                 # Descripción general e instrucciones del proyecto
+```
+
+---
+
 ## Instrucciones para reproducir el proyecto
 
 ### 1. Clonar el repositorio
